@@ -28,6 +28,7 @@ import static android.net.BpfNetMapsConstants.INGRESS_DISCARD_MAP_PATH;
 import static android.net.BpfNetMapsConstants.LOCAL_NET_ACCESS_MAP_PATH;
 import static android.net.BpfNetMapsConstants.LOCAL_NET_BLOCKED_UID_MAP_PATH;
 import static android.net.BpfNetMapsConstants.LOCKDOWN_VPN_MATCH;
+import static android.net.BpfNetMapsConstants.LOCKDOWN_VPN_REGULAR_APP_MATCH;
 import static android.net.BpfNetMapsConstants.UID_OWNER_MAP_PATH;
 import static android.net.BpfNetMapsConstants.UID_PERMISSION_MAP_PATH;
 import static android.net.BpfNetMapsConstants.UID_RULES_CONFIGURATION_KEY;
@@ -53,10 +54,13 @@ import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.app.StatsManager;
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.net.BpfNetMapsUtils;
 import android.net.INetd;
 import android.net.UidOwnerValue;
 import android.os.Build;
+import android.os.Process;
 import android.os.RemoteException;
 import android.os.ServiceSpecificException;
 import android.os.UserHandle;
@@ -147,6 +151,8 @@ public class BpfNetMaps {
             Pair.create(TRAFFIC_PERMISSION_UPDATE_DEVICE_STATS, "PERMISSION_UPDATE_DEVICE_STATS")
     );
     private final InterfaceTracker mInterfaceTracker;
+
+    private Context mContext;
 
     /**
      * Set configurationMap for test.
@@ -449,6 +455,32 @@ public class BpfNetMaps {
         mNetd = netd;
         mDeps = deps;
         mInterfaceTracker = interfaceTracker;
+        mContext = context;
+    }
+
+    /**
+     * Return true if this uid is a core system component, or if at least one of the packages
+     * using it is a system app. Equivalent of GrapheneOS's android.ext.ConnectivityUtil.isSystem().
+     */
+    private boolean isSystemUid(final int uid) {
+        if (UserHandle.getAppId(uid) < Process.FIRST_APPLICATION_UID) {
+            return true;
+        }
+        final PackageManager pm = mContext.createContextAsUser(
+                UserHandle.getUserHandleForUid(uid), 0 /* flags */).getPackageManager();
+        final String[] packageNames = pm.getPackagesForUid(uid);
+        if (packageNames == null) {
+            return false;
+        }
+        for (String packageName : packageNames) {
+            try {
+                final ApplicationInfo appInfo = pm.getApplicationInfo(packageName, 0 /* flags */);
+                if ((appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0) {
+                    return true;
+                }
+            } catch (PackageManager.NameNotFoundException ignored) { }
+        }
+        return false;
     }
 
     private void maybeThrow(final int err, final String msg) {
@@ -822,8 +854,12 @@ public class BpfNetMaps {
 
         if (add) {
             addRule(uid, LOCKDOWN_VPN_MATCH, "updateUidLockdownRule");
+            if (!isSystemUid(uid)) {
+                addRule(uid, LOCKDOWN_VPN_REGULAR_APP_MATCH, "updateUidLockdownRule");
+            }
         } else {
             removeRule(uid, LOCKDOWN_VPN_MATCH, "updateUidLockdownRule");
+            removeRule(uid, LOCKDOWN_VPN_REGULAR_APP_MATCH, "updateUidLockdownRule");
         }
     }
 
