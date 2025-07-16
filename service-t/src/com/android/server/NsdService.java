@@ -51,6 +51,8 @@ import android.annotation.RequiresApi;
 import android.app.ActivityManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.INetd;
 import android.net.InetAddresses;
@@ -80,10 +82,12 @@ import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Message;
+import android.os.Process;
 import android.os.RemoteCallbackList;
 import android.os.RemoteException;
 import android.os.UserHandle;
 import android.provider.DeviceConfig;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.ArraySet;
 import android.util.Log;
@@ -2464,12 +2468,56 @@ public class NsdService extends INsdManager.Stub {
         }
     }
 
+    private static final String ALWAYS_ON_VPN_LOCKDOWN = "always_on_vpn_lockdown";
+
+    /**
+     * Equivalent of GrapheneOS's android.ext.ConnectivityUtil.isRegularAppWithLockdownVpnEnabled():
+     * true if always-on VPN lockdown is enabled for the uid's user and the uid is neither a core
+     * system uid nor used by any system app.
+     */
+    private boolean isRegularAppWithLockdownVpnEnabled(int uid) {
+        final long token = Binder.clearCallingIdentity();
+        try {
+            final Context userContext = mContext.createContextAsUser(
+                    UserHandle.getUserHandleForUid(uid), 0 /* flags */);
+            if (Settings.Secure.getInt(userContext.getContentResolver(),
+                    ALWAYS_ON_VPN_LOCKDOWN, 0) != 1) {
+                return false;
+            }
+            if (UserHandle.getAppId(uid) < Process.FIRST_APPLICATION_UID) {
+                return false;
+            }
+            final PackageManager pm = userContext.getPackageManager();
+            final String[] packageNames = pm.getPackagesForUid(uid);
+            if (packageNames == null) {
+                return true;
+            }
+            for (String packageName : packageNames) {
+                try {
+                    final ApplicationInfo appInfo = pm.getApplicationInfo(packageName, 0);
+                    if ((appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0) {
+                        return false;
+                    }
+                } catch (PackageManager.NameNotFoundException ignored) { }
+            }
+            return true;
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
     @Override
     public INsdServiceConnector connect(INsdManagerCallback cb, boolean useJavaBackend) {
         mContext.enforceCallingOrSelfPermission(android.Manifest.permission.INTERNET, "NsdService");
         final int uid = mDeps.getCallingUid();
         if (cb == null) {
             throw new IllegalArgumentException("Unknown client callback from uid=" + uid);
+        }
+        // Unfortunately we have to allow system apps to use this service even when under a lockdown
+        // VPN, otherwise would break things.
+        if (isRegularAppWithLockdownVpnEnabled(uid)) {
+            Log.d(TAG, "connect(): caller (uid " + uid + ") is under VPN lockdown, returning null");
+            return null;
         }
         if (DBG) Log.d(TAG, "New client connect. useJavaBackend=" + useJavaBackend);
         final INsdServiceConnector connector = new NsdServiceConnector();
